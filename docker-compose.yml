@@ -1,0 +1,380 @@
+networks:
+  dev-net:
+    external: true
+
+services:
+
+  # //////////////
+  # //Databases//
+  # ////////////
+
+  postgres:
+    image: postgres:17.6-alpine3.22
+    container_name: postgres
+    restart: always
+    ports:
+      - 5432:5432
+    environment:
+      - POSTGRES_PASSWORD=root
+      - POSTGRES_USER=root
+    volumes:
+      - ./.docker/db_data/postgres:/var/lib/postgresql/data
+    networks:
+      - dev-net
+
+  redis:
+    image: redis:latest
+    container_name: redis
+    restart: unless-stopped
+    volumes:
+      - ./.docker/db_data/redis:/data
+    command: redis-server --appendonly yes
+    networks:
+      - dev-net
+  
+  mongo:
+    image: mongo:8.2.1
+    container_name: mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - ./.docker/db_data/mongo:/data/db
+    networks:
+      - dev-net
+  
+  # ////////////////////
+  # //Object Storage //
+  # //////////////////
+
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    restart: unless-stopped
+    ports:
+      - "9000:9000"  # S3 API
+      - "9001:9001"  # Web Console
+    environment:
+      MINIO_ROOT_USER: admin123
+      MINIO_ROOT_PASSWORD: admin123
+    volumes:
+      - ./.docker/db_data/minio:/data
+    command: server /data --console-address ":9001"
+    networks:
+      - dev-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # ////////////////////
+  # //Message Brokers//
+  # //////////////////
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - ./.docker/db_data/rabbitmq_data:/var/lib/rabbitmq
+    environment:
+      - RABBITMQ_DEFAULT_USER=root
+      - RABBITMQ_DEFAULT_PASS=root
+    networks:
+      - dev-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  
+  # /////////////////
+  # //Auth Service//
+  # ///////////////
+
+  web-auth:
+    image: nginx:latest
+    container_name: web-auth
+    ports:
+      - "8080:80"
+    volumes:
+      - ./.docker/authService/nginx/default.conf:/etc/nginx/conf.d/default.conf
+      - ./authService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - php-fpm-auth
+
+  php-fpm-auth:
+    build: 
+      context: .
+      dockerfile: ./.docker/authService/php-fpm/Dockerfile
+    container_name: php-fpm-auth
+    command: php-fpm
+    volumes:
+      - ./authService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - postgres
+      - redis
+      - rabbitmq
+
+  worker-auth:
+    build: 
+      context: .
+      dockerfile: ./.docker/authService/php-fpm/Dockerfile
+    container_name: worker-auth
+    command: supervisord -c /etc/supervisor/conf.d/supervisord.conf
+    volumes:
+      - ./authService:/var/www/html
+    depends_on:
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - dev-net
+    restart: unless-stopped
+
+  # /////////////////
+  # //SMTP Service//
+  # ///////////////
+
+  smtp-service:
+    build: ../smtp/
+    container_name: smtp-service
+    ports:
+      - "1025:1025"    # SMTP порт
+      - "8025:8025"    # Web UI порт
+    environment:
+      - SMTP_HOST=0.0.0.0
+      - SMTP_PORT=1025
+      - WEB_HOST=0.0.0.0
+      - WEB_PORT=8025
+      - MAX_MESSAGES=1000
+      - DOMAIN=localhost
+      - ALLOW_ANY_AUTH=true
+    volumes:
+      - ../smtp/smtp_data:/app/data
+    networks:
+      - dev-net
+
+  # ////////////////////
+  # //Profile Service//
+  # //////////////////
+
+  web-profile:
+    image: nginx:latest
+    container_name: web-profile
+    ports:
+      - "8081:80"
+    volumes:
+      - ./.docker/profileService/nginx/default.conf:/etc/nginx/conf.d/default.conf
+      - ./profileService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - php-fpm-profile
+
+  php-fpm-profile:
+    build: 
+      context: .
+      dockerfile: ./.docker/profileService/php-fpm/Dockerfile
+    container_name: php-fpm-profile
+    command: php-fpm
+    volumes:
+      - ./profileService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - mongo
+      - redis
+      - rabbitmq
+
+  worker-profile:
+    build:
+      context: .
+      dockerfile: ./.docker/profileService/php-fpm/Dockerfile
+    container_name: worker-profile
+    command: supervisord -c /etc/supervisor/conf.d/supervisord.conf
+    volumes:
+      - ./profileService:/var/www/html
+    depends_on:
+      mongo:
+        condition: service_started
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - dev-net
+    restart: unless-stopped
+
+  # ///////////////////
+  # //Course Service//
+  # /////////////////
+
+  web-courses:
+    image: nginx:latest
+    container_name: web-courses
+    ports:
+      - "8082:80"
+    volumes:
+      - ./.docker/coursesService/nginx/default.conf:/etc/nginx/conf.d/default.conf
+      - ./coursesService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - php-fpm-courses
+
+  php-fpm-courses:
+    build: 
+      context: .
+      dockerfile: ./.docker/coursesService/php-fpm/Dockerfile
+    container_name: php-fpm-courses
+    command: php-fpm
+    volumes:
+      - ./coursesService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - mongo
+      - redis
+      - rabbitmq
+
+  worker-courses:
+    build:
+      context: .
+      dockerfile: ./.docker/coursesService/php-fpm/Dockerfile
+    container_name: worker-courses
+    command: supervisord -c /etc/supervisor/conf.d/supervisord.conf
+    volumes:
+      - ./coursesService:/var/www/html
+    depends_on:
+      mongo:
+        condition: service_started
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      worker-learning:
+        condition: service_started
+    networks:
+      - dev-net
+    restart: unless-stopped
+  
+  # ////////////////////
+  # //Learning Service//
+  # //////////////////
+
+  web-learning:
+    image: nginx:latest
+    container_name: web-learning
+    ports:
+      - "8083:80"
+    volumes:
+      - ./.docker/learningService/nginx/default.conf:/etc/nginx/conf.d/default.conf
+      - ./learningService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - php-fpm-learning
+
+  php-fpm-learning:
+    build:
+      context: .
+      dockerfile: ./.docker/learningService/php-fpm/Dockerfile
+    container_name: php-fpm-learning
+    command: php-fpm
+    volumes:
+      - ./learningService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - mongo
+      - redis
+      - rabbitmq
+      - minio
+
+  worker-learning:
+    build:
+      context: .
+      dockerfile: ./.docker/learningService/php-fpm/Dockerfile
+    container_name: worker-learning
+    command: supervisord -c /etc/supervisor/conf.d/supervisord.conf
+    volumes:
+      - ./learningService:/var/www/html
+    depends_on:
+      mongo:
+        condition: service_started
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - dev-net
+    restart: unless-stopped
+
+  # ////////////////////
+  # //Testing Service//
+  # //////////////////
+
+  web-testing:
+    image: nginx:latest
+    container_name: web-testing
+    ports:
+      - "8084:80"
+    volumes:
+      - ./.docker/testingService/nginx/default.conf:/etc/nginx/conf.d/default.conf
+      - ./testingService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - php-fpm-testing
+
+  php-fpm-testing:
+    build:
+      context: .
+      dockerfile: ./.docker/testingService/php-fpm/Dockerfile
+    container_name: php-fpm-testing
+    command: php-fpm
+    volumes:
+      - ./testingService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      - mongo
+      - redis
+      - rabbitmq
+      - minio
+
+
+  worker-testing:
+    build:
+      context: .
+      dockerfile: ./.docker/testingService/php-fpm/Dockerfile
+    container_name: worker-testing
+    command: supervisord -c /etc/supervisor/conf.d/supervisord.conf
+    volumes:
+      - ./testingService:/var/www/html
+    networks:
+      - dev-net
+    depends_on:
+      postgres:
+        condition: service_started
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
